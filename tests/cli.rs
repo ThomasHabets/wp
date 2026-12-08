@@ -165,3 +165,20 @@ fn interruption_aborts_nested_reader_with_input_still_open() {
         drop(stdin);
     }
 }
+
+#[test]
+fn buffered_eof_write_failure_is_reported() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (writer, reader) = UnixStream::pair().unwrap();
+    drop(reader);
+    let output = Command::new(wp())
+        .args(["-o", "true"])
+        .stdout(OwnedFd::from(writer))
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stdout"));
+}

@@ -314,9 +314,11 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
     if opt.output {
-        std::io::stdout()
+        let mut stdout = std::io::stdout().lock();
+        stdout
             .write_all(&[EOF])
             .context("failed to write EOF to stdout")?;
+        stdout.flush().context("failed to flush stdout")?;
     }
     Ok(())
 }
