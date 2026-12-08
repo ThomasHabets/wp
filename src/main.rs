@@ -5,8 +5,8 @@ use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
 
+use anyhow::{Context, Result};
 use clap::Parser;
-use anyhow::{Result, Context};
 
 const ESC: u8 = b'_';
 const EESC: u8 = b'-';
@@ -184,10 +184,10 @@ fn main() -> Result<()> {
         prep.stdin(Stdio::piped());
     }
 
-    let mut child = prep
-        .args(&opt.args)
-        .spawn()
-        .context(format!("Running command {:?} with flags {:?}", &opt.command, &opt.args))?;
+    let mut child = prep.args(&opt.args).spawn().context(format!(
+        "Running command {:?} with flags {:?}",
+        opt.command, opt.args
+    ))?;
 
     let (ok_out_tx, ok_out_rx) = mpsc::channel();
 
