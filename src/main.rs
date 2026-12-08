@@ -14,7 +14,7 @@ use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::libc;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::signal::{Signal, killpg};
+use nix::sys::signal::{SigSet, Signal, killpg};
 use nix::unistd::Pid;
 use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -293,6 +293,10 @@ fn main() -> Result<()> {
 
     let (tx, rx) = mpsc::channel();
     if let Some(mut signals) = signals {
+        // Unblock after spawning so the command retains its inherited mask.
+        let mut child_events = SigSet::empty();
+        child_events.add(Signal::SIGCHLD);
+        child_events.thread_unblock()?;
         let tx = tx.clone();
         thread::spawn(move || {
             for sig in signals.forever() {

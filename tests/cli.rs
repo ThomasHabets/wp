@@ -333,3 +333,28 @@ fn command_name_ends_wrapper_option_parsing() {
         );
     }
 }
+
+#[test]
+fn inherited_blocked_sigchld_allows_input_mode_to_finish() {
+    use nix::sys::signal::{SigSet, Signal};
+    use std::os::unix::process::CommandExt;
+
+    for flags in [&[][..], &["--no-process-group"][..]] {
+        let mut command = Command::new(wp());
+        command
+            .arg("-i")
+            .args(flags)
+            .arg("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        let mut blocked = SigSet::empty();
+        blocked.add(Signal::SIGCHLD);
+        // SAFETY: the sole pre-exec operation sets this thread's signal mask.
+        unsafe {
+            command.pre_exec(move || blocked.thread_block().map_err(Into::into));
+        }
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"Z").unwrap();
+        assert!(wait_for_exit(&mut child).success());
+    }
+}
