@@ -97,3 +97,16 @@ fn closed_stdout_pipe_does_not_panic() {
     assert!(!stderr.contains("panicked"));
     assert_ne!(output.status.code(), Some(101));
 }
+
+#[test]
+fn stdin_read_error_kills_child_before_eof() {
+    let output = Command::new(wp())
+        .args(["-i", "sh", "-c", "read -r line || echo committed"])
+        .stdin(fs::File::open(".").unwrap())
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to read from stdin"));
+}

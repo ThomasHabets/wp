@@ -39,34 +39,25 @@ impl Decapper {
             count: 0,
         }
     }
-    // Return:
-    // * Some(true) if EOF found.
-    // * Some(false) if we should carry on.
-    // * None if we should stop. Bad input.
-    fn add(&mut self, mut next: &std::process::ChildStdin, x: &[u8]) -> Option<bool> {
+    fn add(&mut self, mut next: &std::process::ChildStdin, x: &[u8]) -> Result<()> {
         let mut out = Vec::new();
-        let mut ret = false;
         for ch in x {
             self.count += 1;
             match self.state {
                 State::Idle => match *ch {
-                    EOF => {
-                        ret = true;
-                        self.state = State::Eof;
-                    }
+                    EOF => self.state = State::Eof,
                     SOB => {
                         self.state = State::Data;
                     }
                     other => {
                         let u = &[other];
                         let s = std::str::from_utf8(u).unwrap_or("<binary>");
-                        eprintln!(
-                            "wp: got invalid command character in input at index {}: {} ({})",
+                        anyhow::bail!(
+                            "got invalid command character in input at index {}: {} ({})",
                             self.count - 1,
                             other,
                             s
                         );
-                        return None;
                     }
                 },
                 State::Data => match *ch {
@@ -96,36 +87,42 @@ impl Decapper {
                     other => {
                         let u = &[other];
                         let s = std::str::from_utf8(u).unwrap_or("<binary>");
-                        eprintln!(
-                            "wp: invalid escape input at index {}: {} ({})",
+                        anyhow::bail!(
+                            "invalid escape input at index {}: {} ({})",
                             self.count - 1,
                             other,
                             s
                         );
-                        return None;
                     }
                 },
                 State::Eof => {
                     let u = &[*ch];
                     let s = std::str::from_utf8(u).unwrap_or("<binary>");
-                    eprintln!(
-                        "wp: got input after EOF at index {}: {ch} ({s})",
+                    anyhow::bail!(
+                        "got input after EOF at index {}: {ch} ({s})",
                         self.count - 1,
                     );
-                    return None;
                 }
             };
         }
-        if out.is_empty() {
-            return Some(ret);
+        next.write_all(&out)
+            .context("failed to write to child stdin")
+    }
+}
+
+fn forward_input(childin: &std::process::ChildStdin) -> Result<()> {
+    let mut dec = Decapper::new();
+    let mut stdin = std::io::stdin().lock();
+    let mut buffer = [0; 4096];
+    loop {
+        let n = stdin
+            .read(&mut buffer)
+            .context("failed to read from stdin")?;
+        if n == 0 {
+            anyhow::ensure!(matches!(dec.state, State::Eof), "missing protocol EOF");
+            return Ok(());
         }
-        match next.write_all(out.as_slice()) {
-            Ok(_) => Some(ret),
-            Err(e) => {
-                eprintln!("wp: Error writing to stdout: {}", e);
-                None
-            }
-        }
+        dec.add(childin, &buffer[..n])?;
     }
 }
 
@@ -244,49 +241,18 @@ fn main() -> Result<()> {
                 .take()
                 .context("failed to take ownership of child stdin")?;
             thread::spawn(move || {
-                let mut dec = Decapper::new();
-                let mut saw_eof = false;
-                loop {
-                    let mut buffer = vec![0; 4096_usize];
-                    let n = std::io::stdin()
-                        .read(&mut buffer)
-                        .context("failed to read from stdin")?;
-                    if n == 0 {
-                        if saw_eof {
-                            drop(childin);
-                            ctx.send(child.wait())
-                                .context("failed to send wait status from ithread")?;
-                            return Ok(true);
-                        }
-                        break;
+                let result = forward_input(&childin);
+                if let Err(e) = &result {
+                    // Keep stdin open until the child is killed, so it cannot commit on EOF.
+                    if let Err(kill_err) = child.kill() {
+                        eprintln!("wp: failed to kill child: {kill_err}");
                     }
-                    let buf = &buffer[0..n];
-                    match dec.add(&childin, buf) {
-                        Some(true) => {
-                            saw_eof = true;
-                        }
-                        Some(false) => (),
-                        None => break,
-                    }
+                    eprintln!("wp: {e:#}");
                 }
-                if let Err(e) = child.kill() {
-                    eprintln!("wp: failed to kill child: {}", e);
-                }
-                let ws = child.wait();
-                if let Ok(ecode) = ws
-                    && ecode.success()
-                {
-                    eprintln!("wp: Killed child, but it died a happy process");
-                }
-                ctx.send(ws)
-                    .context("failed to send wait status from ithread after kill")?;
-                // TODO: Ideally we would send a fake error if
-                // kill results in exit code 0, but I can't find
-                // how to do that.
-                //
-                // Instead we're sending the success, but having
-                // the thread return false.
-                Ok(false)
+                drop(childin);
+                ctx.send(child.wait())
+                    .context("failed to send wait status from ithread")?;
+                Ok(result.is_ok())
             })
         } else {
             thread::spawn(move || {
