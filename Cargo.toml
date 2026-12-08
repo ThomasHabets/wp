@@ -12,6 +12,8 @@ description = "Wrap a pipe for safer processing"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4", features = ["derive", "cargo"]}
+nix = { version = "0.31", features = ["signal"] }
+signal-hook = "0.3"
 
 [[bin]]
 name = "wp"

@@ -1,12 +1,16 @@
 use std::io::{Read, Write};
-use std::os::unix::process::ExitStatusExt;
-use std::process::Command;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
+use std::process::{Child, ChildStdin, ChildStdout, Command};
 use std::sync::mpsc;
 use std::thread;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
+use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+use signal_hook::iterator::Signals;
 
 const ESC: u8 = b'_';
 const EESC: u8 = b'-';
@@ -160,6 +164,10 @@ struct Opt {
     #[arg(short, long)]
     output: bool,
 
+    /// Keep the inherited process group and kill only the direct child on input failure.
+    #[arg(long)]
+    no_process_group: bool,
+
     command: String,
 
     #[arg(trailing_var_arg = true,
@@ -167,6 +175,36 @@ struct Opt {
         num_args = 1..,
     )]
     args: Vec<String>,
+}
+
+fn forward_output(mut childout: ChildStdout) -> Result<()> {
+    let mut buffer = [0; 4096];
+    loop {
+        let n = childout
+            .read(&mut buffer)
+            .context("failed to read from child stdout")?;
+        if n == 0 {
+            return Ok(());
+        }
+        std::io::stdout()
+            .write_all(&encap(&buffer[..n]))
+            .context("failed to write to stdout")?;
+    }
+}
+
+enum Event {
+    Input(Result<()>, ChildStdin),
+    Output(Result<()>),
+    Signal(i32),
+}
+
+fn abort_child(child: &mut Child, grouped: bool) -> Result<()> {
+    if grouped {
+        killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL)
+            .context("failed to kill child process group")
+    } else {
+        child.kill().context("failed to kill child")
+    }
 }
 
 fn main() -> Result<()> {
@@ -181,118 +219,104 @@ fn main() -> Result<()> {
         prep.stdin(Stdio::piped());
     }
 
+    let grouped = opt.input && !opt.no_process_group;
+    let signals = if grouped {
+        prep.process_group(0);
+        // Register before spawn so an interrupt during startup is queued.
+        Some(Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGCHLD])?)
+    } else {
+        None
+    };
+
     let mut child = prep.args(&opt.args).spawn().context(format!(
         "Running command {:?} with flags {:?}",
         opt.command, opt.args
     ))?;
 
-    let (ok_out_tx, ok_out_rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut signals) = signals {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            for sig in signals.forever() {
+                if tx.send(Event::Signal(sig)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
 
-    let othread: std::thread::JoinHandle<anyhow::Result<bool>> = {
-        if opt.output {
-            let mut childout = child
-                .stdout
-                .take()
-                .context("wp: failed to take ownership of child stdout")?;
-            thread::spawn(move || {
-                loop {
-                    let mut buffer = vec![0; 4096_usize];
-                    let n = match childout.read(&mut buffer) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            eprintln!("wp: failed to read from child stdout: {}", e);
-                            return Ok(false);
-                        }
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    if let Err(e) = std::io::stdout().write_all(&encap(&buffer[0..n])) {
-                        eprintln!("wp: Error writing to stdout: {e}");
-                        return Ok(false);
-                    }
-                }
-                match ok_out_rx.recv() {
-                    Ok(send_eof) => {
-                        if send_eof && let Err(e) = std::io::stdout().write_all(&[EOF]) {
-                            eprintln!("wp: Error writing EOF to stdout: {e}");
-                            Ok(false)
-                        } else {
-                            Ok(true)
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("wp: Did not get EOF success status. Assuming not: {e}");
-                        Ok(false)
-                    }
-                }
-            })
-        } else {
-            thread::spawn(move || Ok(true))
+    if let Some(childin) = child.stdin.take() {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let result = forward_input(&childin);
+            // The supervisor must abort the group before this pipe closes on error.
+            let _ = tx.send(Event::Input(result, childin));
+        });
+    }
+    if let Some(childout) = child.stdout.take() {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Event::Output(forward_output(childout)));
+        });
+    }
+    drop(tx);
+
+    let mut input_done = !opt.input;
+    let mut output_done = !opt.output;
+    let mut io_ok = true;
+    let status = loop {
+        // Keep the leader unreaped while forwarding I/O so its group ID stays reserved.
+        if input_done && output_done {
+            if !grouped {
+                break child.wait()?;
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
         }
-    };
-
-    let (ctx, crx) = mpsc::channel();
-
-    let ithread: std::thread::JoinHandle<anyhow::Result<bool>> = {
-        if opt.input {
-            let childin = child
-                .stdin
-                .take()
-                .context("failed to take ownership of child stdin")?;
-            thread::spawn(move || {
-                let result = forward_input(&childin);
-                if let Err(e) = &result {
-                    // Keep stdin open until the child is killed, so it cannot commit on EOF.
-                    if let Err(kill_err) = child.kill() {
-                        eprintln!("wp: failed to kill child: {kill_err}");
-                    }
+        match rx.recv()? {
+            Event::Input(result, childin) => {
+                if let Err(e) = result {
+                    abort_child(&mut child, grouped)?;
                     eprintln!("wp: {e:#}");
+                    io_ok = false;
                 }
                 drop(childin);
-                ctx.send(child.wait())
-                    .context("failed to send wait status from ithread")?;
-                Ok(result.is_ok())
-            })
-        } else {
-            thread::spawn(move || {
-                ctx.send(child.wait())
-                    .context("failed to send wait status from fake ithread")?;
-                Ok(true)
-            })
+                input_done = true;
+            }
+            Event::Output(result) => {
+                if let Err(e) = result {
+                    eprintln!("wp: {e:#}");
+                    io_ok = false;
+                }
+                output_done = true;
+            }
+            Event::Signal(SIGCHLD) => continue,
+            Event::Signal(sig) => {
+                abort_child(&mut child, grouped)?;
+                child.wait()?;
+                std::process::exit(128 + sig);
+            }
         }
     };
-
-    let ecode = crx
-        .recv()
-        .context("main thread getting back client object")?
-        .context("waiting for child process")?;
-    let child_exit_code = if ecode.success() {
-        None
-    } else if let Some(code) = ecode.code() {
-        eprintln!("wp: Subprocess died with exit code {}", code);
-        Some(code)
-    } else if let Some(sig) = ecode.signal() {
-        eprintln!("wp: died due to signal {}", sig);
-        Some(1)
-    } else {
-        eprintln!("wp: with no exit code and no signal");
-        Some(1)
-    };
-
-    let ithread_ok = ithread.join().expect("failed to join input reading")?;
+    if !status.success() {
+        if let Some(code) = status.code() {
+            eprintln!("wp: Subprocess died with exit code {code}");
+            std::process::exit(code);
+        }
+        eprintln!(
+            "wp: died due to signal {}",
+            status.signal().unwrap_or_default()
+        );
+        std::process::exit(1);
+    }
+    if !io_ok {
+        std::process::exit(1);
+    }
     if opt.output {
-        let _ = ok_out_tx.send(child_exit_code.is_none() && ithread_ok);
-    }
-    let othread_ok = othread.join().expect("failed to join output writing")?;
-    if let Some(code) = child_exit_code {
-        std::process::exit(code);
-    }
-    if !ithread_ok {
-        std::process::exit(1);
-    }
-    if !othread_ok {
-        std::process::exit(1);
+        std::io::stdout()
+            .write_all(&[EOF])
+            .context("failed to write EOF to stdout")?;
     }
     Ok(())
 }

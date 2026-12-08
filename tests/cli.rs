@@ -110,3 +110,58 @@ fn stdin_read_error_kills_child_before_eof() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("failed to read from stdin"));
 }
+
+fn nested_reader(extra_args: &[&str]) -> std::process::Child {
+    // The trailing ':' keeps the outer shell alive as the direct child.
+    let mut child = Command::new(wp())
+        .arg("-i")
+        .args(extra_args)
+        .args([
+            "sh",
+            "-c",
+            r#"sh -c 'printf R; read -r line || printf committed'; :"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(ready, *b"R");
+    child
+}
+
+#[test]
+fn truncated_input_aborts_nested_reader_unless_opted_out() {
+    for (flags, expected) in [
+        (&[][..], &b""[..]),
+        (&["--no-process-group"][..], &b"committed"[..]),
+    ] {
+        let mut child = nested_reader(flags);
+        child.stdin.take().unwrap().write_all(b"<partial>").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.stdout, expected);
+    }
+}
+
+#[test]
+fn interruption_aborts_nested_reader_with_input_still_open() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+
+    for signal in [Signal::SIGINT, Signal::SIGTERM] {
+        let mut child = nested_reader(&[]);
+        let stdin = child.stdin.take().unwrap();
+        kill(Pid::from_raw(child.id() as i32), signal).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(128 + signal as i32));
+        assert!(output.stdout.is_empty());
+        drop(stdin);
+    }
+}

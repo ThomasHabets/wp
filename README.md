@@ -19,6 +19,15 @@ Examples:
 `wp` wraps either stdin (`-i`), stdout (`-o`), or both (`-io`), of its child
 process.
 
+With `-i` (including `-io`), `wp` starts the command in a separate Unix
+process group. If input fails or `wp` receives SIGINT, SIGTERM, SIGHUP, or
+SIGQUIT, it kills that group before closing the command's input pipe. This
+covers subprocesses that stay in the group, including commands run by a shell.
+
+Use `wp -i --no-process-group command ...` to keep the inherited process group
+and normal terminal signal handling. In this mode an input failure kills only
+the direct child, so a surviving subprocess can see EOF on partial input.
+
 ### Example: backup script
 
 ```shell
