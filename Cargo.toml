@@ -10,6 +10,7 @@ keywords = ["shell"]
 description = "Wrap a pipe for safer processing"
 
 [dependencies]
+anyhow = "1.0.105"
 clap = { version = "4", features = ["derive", "cargo"]}
 
 [[bin]]

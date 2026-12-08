@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use clap::Parser;
+use anyhow::{Result, Context};
 
 const ESC: u8 = b'_';
 const EESC: u8 = b'-';
@@ -171,7 +172,7 @@ struct Opt {
     args: Vec<String>,
 }
 
-fn main() {
+fn main() -> Result<()> {
     let opt = Opt::parse();
 
     // TODO: move all but flag parsing to lib.
@@ -184,9 +185,9 @@ fn main() {
     }
 
     let mut child = prep
-        .args(&opt.args[0..])
+        .args(&opt.args)
         .spawn()
-        .expect("failed to execute child");
+        .context(format!("Running command {:?} with flags {:?}", &opt.command, &opt.args))?;
 
     let (ok_out_tx, ok_out_rx) = mpsc::channel();
 
@@ -325,4 +326,5 @@ fn main() {
     if !othread_ok {
         std::process::exit(1);
     }
+    Ok(())
 }
