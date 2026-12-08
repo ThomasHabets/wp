@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::os::fd::AsFd;
@@ -174,13 +175,13 @@ struct Opt {
     #[arg(long)]
     no_process_group: bool,
 
-    command: String,
+    command: OsString,
 
     #[arg(trailing_var_arg = true,
         allow_hyphen_values = true,
         num_args = 1..,
     )]
-    args: Vec<String>,
+    args: Vec<OsString>,
 }
 
 fn forward_output(mut childout: ChildStdout, send_eof: mpsc::Receiver<bool>) -> Result<()> {

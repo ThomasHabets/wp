@@ -301,3 +301,23 @@ fn short_request_is_forwarded_before_the_child_waits_for_a_reply() {
     assert_eq!(tail, b"Z");
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn non_utf8_command_and_argument_are_preserved() {
+    use std::ffi::OsStr;
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    let command = test_path("command").with_extension(OsStr::from_bytes(b"\xff"));
+    symlink("/bin/sh", &command).unwrap();
+    let arg = OsStr::from_bytes(b"file-\xfe");
+    let result = Command::new(wp())
+        .arg(&command)
+        .args(["-c", "printf '%s' \"$1\"", "sh"])
+        .arg(arg)
+        .output()
+        .unwrap();
+    fs::remove_file(command).unwrap();
+
+    assert!(result.status.success());
+    assert_eq!(result.stdout, arg.as_bytes());
+}
