@@ -191,20 +191,20 @@ fn main() -> Result<()> {
 
     let (ok_out_tx, ok_out_rx) = mpsc::channel();
 
-    let othread = (|| {
+    let othread: std::thread::JoinHandle<anyhow::Result<bool>> = {
         if opt.output {
             let mut childout = child
                 .stdout
                 .take()
-                .expect("failed to take ownership of child stdout");
-            return thread::spawn(move || {
+                .context("wp: failed to take ownership of child stdout")?;
+            thread::spawn(move || {
                 loop {
                     let mut buffer = vec![0; 4096_usize];
                     let n = match childout.read(&mut buffer) {
                         Ok(n) => n,
                         Err(e) => {
                             eprintln!("wp: failed to read from child stdout: {}", e);
-                            return false;
+                            return Ok(false);
                         }
                     };
                     if n == 0 {
@@ -212,50 +212,51 @@ fn main() -> Result<()> {
                     }
                     if let Err(e) = std::io::stdout().write_all(&encap(&buffer[0..n])) {
                         eprintln!("wp: Error writing to stdout: {e}");
-                        return false;
+                        return Ok(false);
                     }
                 }
                 match ok_out_rx.recv() {
                     Ok(send_eof) => {
                         if send_eof && let Err(e) = std::io::stdout().write_all(&[EOF]) {
                             eprintln!("wp: Error writing EOF to stdout: {e}");
-                            false
+                            Ok(false)
                         } else {
-                            true
+                            Ok(true)
                         }
                     }
                     Err(e) => {
                         eprintln!("wp: Did not get EOF success status. Assuming not: {e}");
-                        false
+                        Ok(false)
                     }
                 }
-            });
+            })
+        } else {
+            thread::spawn(move || Ok(true))
         }
-        thread::spawn(move || true)
-    })();
+    };
 
     let (ctx, crx) = mpsc::channel();
 
-    let ithread = (|| {
+    let ithread: std::thread::JoinHandle<anyhow::Result<bool>> = {
         if opt.input {
             let childin = child
                 .stdin
                 .take()
-                .expect("failed to take ownership of child stdin");
-            return thread::spawn(move || {
+                .context("failed to take ownership of child stdin")?;
+            thread::spawn(move || {
                 let mut dec = Decapper::new();
                 let mut saw_eof = false;
                 loop {
                     let mut buffer = vec![0; 4096_usize];
                     let n = std::io::stdin()
                         .read(&mut buffer)
-                        .expect("failed to read from stdin");
+                        .context("failed to read from stdin")?;
                     if n == 0 {
                         if saw_eof {
                             drop(childin);
                             ctx.send(child.wait())
-                                .expect("failed to send wait status from ithread");
-                            return true;
+                                .context("failed to send wait status from ithread")?;
+                            return Ok(true);
                         }
                         break;
                     }
@@ -278,27 +279,28 @@ fn main() -> Result<()> {
                     eprintln!("wp: Killed child, but it died a happy process");
                 }
                 ctx.send(ws)
-                    .expect("failed to send wait status from ithread after kill");
+                    .context("failed to send wait status from ithread after kill")?;
                 // TODO: Ideally we would send a fake error if
                 // kill results in exit code 0, but I can't find
                 // how to do that.
                 //
                 // Instead we're sending the success, but having
                 // the thread return false.
-                false
-            });
+                Ok(false)
+            })
+        } else {
+            thread::spawn(move || {
+                ctx.send(child.wait())
+                    .context("failed to send wait status from fake ithread")?;
+                Ok(true)
+            })
         }
-        thread::spawn(move || {
-            ctx.send(child.wait())
-                .expect("failed to send wait status from fake ithread");
-            true
-        })
-    })();
+    };
 
     let ecode = crx
         .recv()
-        .expect("main thread getting back client object")
-        .expect("wait success");
+        .context("main thread getting back client object")?
+        .context("waiting for child process")?;
     let child_exit_code = if ecode.success() {
         None
     } else if let Some(code) = ecode.code() {
@@ -312,11 +314,11 @@ fn main() -> Result<()> {
         Some(1)
     };
 
-    let ithread_ok = ithread.join().expect("failed to join input reading");
+    let ithread_ok = ithread.join().expect("failed to join input reading")?;
     if opt.output {
         let _ = ok_out_tx.send(child_exit_code.is_none() && ithread_ok);
     }
-    let othread_ok = othread.join().expect("failed to join output writing");
+    let othread_ok = othread.join().expect("failed to join output writing")?;
     if let Some(code) = child_exit_code {
         std::process::exit(code);
     }
