@@ -175,13 +175,12 @@ struct Opt {
     #[arg(long)]
     no_process_group: bool,
 
-    command: OsString,
-
     #[arg(trailing_var_arg = true,
-        allow_hyphen_values = true,
+        required = true,
+        value_name = "COMMAND",
         num_args = 1..,
     )]
-    args: Vec<OsString>,
+    command: Vec<OsString>,
 }
 
 fn forward_output(mut childout: ChildStdout, send_eof: mpsc::Receiver<bool>) -> Result<()> {
@@ -267,7 +266,8 @@ fn main() -> Result<()> {
     let opt = Opt::parse();
 
     // TODO: move all but flag parsing to lib.
-    let mut prep = Command::new(&opt.command);
+    let (command, args) = opt.command.split_first().expect("command is required");
+    let mut prep = Command::new(command);
     if opt.output {
         prep.stdout(Stdio::piped());
     }
@@ -286,9 +286,9 @@ fn main() -> Result<()> {
         None
     };
 
-    let mut child = prep.args(&opt.args).spawn().context(format!(
+    let mut child = prep.args(args).spawn().context(format!(
         "Running command {:?} with flags {:?}",
-        opt.command, opt.args
+        command, args
     ))?;
 
     let (tx, rx) = mpsc::channel();

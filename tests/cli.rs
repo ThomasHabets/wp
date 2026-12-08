@@ -321,3 +321,15 @@ fn non_utf8_command_and_argument_are_preserved() {
     assert!(result.status.success());
     assert_eq!(result.stdout, arg.as_bytes());
 }
+
+#[test]
+fn command_name_ends_wrapper_option_parsing() {
+    for arg in ["--help", "--version", "-i", "--no-process-group", "--"] {
+        let output = Command::new(wp()).args(["echo", arg]).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            Command::new("echo").arg(arg).output().unwrap().stdout
+        );
+    }
+}
