@@ -220,3 +220,53 @@ fn child_failure_exits_while_input_is_open() {
         assert_eq!(output, "<payload>");
     }
 }
+
+#[test]
+fn read_only_stdout_rejects_the_final_marker() {
+    let output = Command::new(wp())
+        .args(["-o", "true"])
+        .stdout(fs::File::open("/dev/null").unwrap())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stdout"));
+}
+
+#[test]
+fn termination_interrupts_a_blocked_final_flush() {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (mut writer, _reader) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    loop {
+        match writer.write(&[0; 1024]) {
+            Ok(n) => assert_ne!(n, 0),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("failed to fill socket: {e}"),
+        }
+    }
+    writer.set_nonblocking(false).unwrap();
+    let mut child = Command::new(wp())
+        .args(["-io", "sh", "-c", "cat >/dev/null; printf R >&2"])
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(writer))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"Z").unwrap();
+    let mut ready = [0];
+    child
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(ready, *b"R");
+    // Give the child time to exit and wp to reach the final write.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+    assert_eq!(wait_for_exit(&mut child).code(), Some(143));
+}

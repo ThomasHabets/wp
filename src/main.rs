@@ -1,4 +1,6 @@
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{LineWriter, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
 use std::process::{Child, ChildStdin, ChildStdout, Command};
@@ -178,19 +180,33 @@ struct Opt {
     args: Vec<String>,
 }
 
-fn forward_output(mut childout: ChildStdout) -> Result<()> {
+fn forward_output(mut childout: ChildStdout, send_eof: mpsc::Receiver<bool>) -> Result<()> {
+    let fd = std::io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .context("failed to duplicate stdout")?;
+    let mut stdout = LineWriter::new(File::from(fd));
     let mut buffer = [0; 4096];
     loop {
         let n = childout
             .read(&mut buffer)
             .context("failed to read from child stdout")?;
         if n == 0 {
-            return Ok(());
+            break;
         }
-        std::io::stdout()
+        stdout
             .write_all(&encap(&buffer[..n]))
             .context("failed to write to stdout")?;
     }
+    // Deliver the child's remaining data even if it subsequently fails.
+    stdout.flush().context("failed to flush stdout")?;
+    if send_eof.recv()? {
+        stdout
+            .write_all(&[EOF])
+            .context("failed to write EOF to stdout")?;
+        stdout.flush().context("failed to flush stdout")?;
+    }
+    Ok(())
 }
 
 enum Event {
@@ -201,7 +217,7 @@ enum Event {
 
 // Inspect the exit status without reaping the process. Its PID must stay
 // reserved until we have finished signaling the group and draining stdout.
-fn child_failed(child: &Child) -> std::io::Result<bool> {
+fn child_success(child: &Child) -> std::io::Result<Option<bool>> {
     // SAFETY: zero is a valid empty siginfo_t. waitid initializes the child
     // status fields on an exit event; WNOHANG can also leave the struct empty.
     unsafe {
@@ -216,9 +232,9 @@ fn child_failed(child: &Child) -> std::io::Result<bool> {
             return Err(std::io::Error::last_os_error());
         }
         Ok(match info.si_code {
-            libc::CLD_EXITED => info.si_status() != 0,
-            libc::CLD_KILLED | libc::CLD_DUMPED => true,
-            _ => false,
+            libc::CLD_EXITED => Some(info.si_status() == 0),
+            libc::CLD_KILLED | libc::CLD_DUMPED => Some(false),
+            _ => None,
         })
     }
 }
@@ -280,10 +296,11 @@ fn main() -> Result<()> {
             let _ = tx.send(Event::Input(result, childin));
         });
     }
+    let (eof_tx, eof_rx) = mpsc::channel();
     if let Some(childout) = child.stdout.take() {
         let tx = tx.clone();
         thread::spawn(move || {
-            let _ = tx.send(Event::Output(forward_output(childout)));
+            let _ = tx.send(Event::Output(forward_output(childout, eof_rx)));
         });
     }
     drop(tx);
@@ -291,14 +308,20 @@ fn main() -> Result<()> {
     let mut input_done = !opt.input;
     let mut output_done = !opt.output;
     let mut io_ok = true;
+    let mut eof_tx = Some(eof_tx);
+    let mut success = None;
     let status = loop {
-        // Keep the leader unreaped while forwarding I/O so its group ID stays reserved.
-        if input_done && output_done {
-            if !grouped {
-                break child.wait()?;
+        if input_done {
+            if !grouped && success.is_none() {
+                success = Some(child.wait()?.success());
             }
-            if let Some(status) = child.try_wait()? {
-                break status;
+            if let Some(ok) = success {
+                if let Some(tx) = eof_tx.take() {
+                    let _ = tx.send(ok && io_ok);
+                }
+                if output_done {
+                    break child.wait()?;
+                }
             }
         }
         match rx.recv()? {
@@ -319,7 +342,10 @@ fn main() -> Result<()> {
                 output_done = true;
             }
             Event::Signal(SIGCHLD) => {
-                if !input_done && child_failed(&child)? {
+                if success.is_none() {
+                    success = child_success(&child)?;
+                }
+                if !input_done && success == Some(false) {
                     if grouped {
                         abort_child(&mut child, true)?;
                     }
@@ -346,13 +372,6 @@ fn main() -> Result<()> {
     }
     if !io_ok {
         std::process::exit(1);
-    }
-    if opt.output {
-        let mut stdout = std::io::stdout().lock();
-        stdout
-            .write_all(&[EOF])
-            .context("failed to write EOF to stdout")?;
-        stdout.flush().context("failed to flush stdout")?;
     }
     Ok(())
 }
