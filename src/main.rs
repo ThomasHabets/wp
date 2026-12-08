@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
 use std::process::{Child, ChildStdin, ChildStdout, Command};
@@ -121,14 +121,31 @@ impl Decapper {
     }
 }
 
+fn wait_readable(fd: BorrowedFd<'_>) -> Result<()> {
+    let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
+    loop {
+        match poll(&mut fds, PollTimeout::NONE) {
+            Ok(_) => return Ok(()),
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 fn forward_input(childin: &std::process::ChildStdin) -> Result<()> {
     let mut dec = Decapper::new();
     let mut stdin = std::io::stdin().lock();
     let mut buffer = [0; 4096];
     loop {
-        let n = stdin
-            .read(&mut buffer)
-            .context("failed to read from stdin")?;
+        let n = match stdin.read(&mut buffer) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                wait_readable(stdin.as_fd()).context("failed to wait for stdin")?;
+                continue;
+            }
+            Err(e) => return Err(e).context("failed to read from stdin"),
+        };
         if n == 0 {
             anyhow::ensure!(matches!(dec.state, State::Eof), "missing protocol EOF");
             return Ok(());
@@ -200,11 +217,8 @@ fn forward_output(mut childout: ChildStdout, send_eof: mpsc::Receiver<bool>) -> 
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 stdout.flush().context("failed to flush stdout")?;
-                let mut fds = [PollFd::new(childout.as_fd(), PollFlags::POLLIN)];
-                match poll(&mut fds, PollTimeout::NONE) {
-                    Ok(_) | Err(Errno::EINTR) => continue,
-                    Err(e) => return Err(e).context("failed to wait for child stdout"),
-                }
+                wait_readable(childout.as_fd()).context("failed to wait for child stdout")?;
+                continue;
             }
             Err(e) => return Err(e).context("failed to read from child stdout"),
         };

@@ -358,3 +358,32 @@ fn inherited_blocked_sigchld_allows_input_mode_to_finish() {
         assert!(wait_for_exit(&mut child).success());
     }
 }
+
+#[test]
+fn nonblocking_input_resumes_after_a_gap_in_a_frame() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (reader, mut writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    writer.write_all(b"<one\n_").unwrap();
+    let mut child = Command::new(wp())
+        .args(["-i", "cat"])
+        .stdin(OwnedFd::from(reader))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut prefix = [0; 4];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut prefix)
+        .unwrap();
+    assert_eq!(&prefix, b"one\n");
+    writer.write_all(b"]two>Z").unwrap();
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b">two");
+}
