@@ -182,3 +182,41 @@ fn buffered_eof_write_failure_is_reported() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("stdout"));
 }
+
+fn wait_for_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("wp did not exit within five seconds");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn child_failure_exits_while_input_is_open() {
+    for flags in [&[][..], &["--no-process-group"][..]] {
+        let mut child = Command::new(wp())
+            .arg("-io")
+            .args(flags)
+            .args(["sh", "-c", "printf payload; exit 7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_eq!(wait_for_exit(&mut child).code(), Some(7));
+        let mut output = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        assert_eq!(output, "<payload>");
+    }
+}

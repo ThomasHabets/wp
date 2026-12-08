@@ -7,6 +7,7 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nix::libc;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
@@ -198,6 +199,30 @@ enum Event {
     Signal(i32),
 }
 
+// Inspect the exit status without reaping the process. Its PID must stay
+// reserved until we have finished signaling the group and draining stdout.
+fn child_failed(child: &Child) -> std::io::Result<bool> {
+    // SAFETY: zero is a valid empty siginfo_t. waitid initializes the child
+    // status fields on an exit event; WNOHANG can also leave the struct empty.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let ret = libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(match info.si_code {
+            libc::CLD_EXITED => info.si_status() != 0,
+            libc::CLD_KILLED | libc::CLD_DUMPED => true,
+            _ => false,
+        })
+    }
+}
+
 fn abort_child(child: &mut Child, grouped: bool) -> Result<()> {
     if grouped {
         killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL)
@@ -224,6 +249,8 @@ fn main() -> Result<()> {
         prep.process_group(0);
         // Register before spawn so an interrupt during startup is queued.
         Some(Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGCHLD])?)
+    } else if opt.input {
+        Some(Signals::new([SIGCHLD])?)
     } else {
         None
     };
@@ -291,7 +318,14 @@ fn main() -> Result<()> {
                 }
                 output_done = true;
             }
-            Event::Signal(SIGCHLD) => continue,
+            Event::Signal(SIGCHLD) => {
+                if !input_done && child_failed(&child)? {
+                    if grouped {
+                        abort_child(&mut child, true)?;
+                    }
+                    input_done = true;
+                }
+            }
             Event::Signal(sig) => {
                 abort_child(&mut child, grouped)?;
                 child.wait()?;
