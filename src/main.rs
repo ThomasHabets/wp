@@ -1,8 +1,10 @@
+mod termination;
+
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::process::{Child, ChildStdin, ChildStdout, Command};
 use std::sync::mpsc;
@@ -16,7 +18,7 @@ use nix::libc;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SigSet, Signal, killpg};
 use nix::unistd::Pid;
-use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+use signal_hook::consts::SIGCHLD;
 use signal_hook::iterator::Signals;
 
 const ESC: u8 = b'_';
@@ -240,7 +242,7 @@ fn forward_output(mut childout: ChildStdout, send_eof: mpsc::Receiver<bool>) -> 
 enum Event {
     Input(Result<()>, ChildStdin),
     Output(Result<()>),
-    Signal(i32),
+    ChildStatusChanged,
 }
 
 // Inspect the exit status without reaping the process. Its PID must stay
@@ -290,17 +292,19 @@ fn main() -> Result<()> {
     }
 
     let grouped = opt.input && !opt.no_process_group;
-    let signals = if grouped {
-        prep.process_group(0);
-        // Register before spawn so an interrupt during startup is queued.
-        Some(Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGCHLD])?)
-    } else if opt.input {
+    let signals = if opt.input {
         Some(Signals::new([SIGCHLD])?)
     } else {
         None
     };
 
-    let mut child = prep.args(args).spawn().context(format!(
+    prep.args(args);
+    let mut child = if grouped {
+        termination::spawn(&mut prep)
+    } else {
+        prep.spawn()
+    }
+    .context(format!(
         "Running command {:?} with flags {:?}",
         command, args
     ))?;
@@ -313,8 +317,8 @@ fn main() -> Result<()> {
         child_events.thread_unblock()?;
         let tx = tx.clone();
         thread::spawn(move || {
-            for sig in signals.forever() {
-                if tx.send(Event::Signal(sig)).is_err() {
+            for _ in signals.forever() {
+                if tx.send(Event::ChildStatusChanged).is_err() {
                     break;
                 }
             }
@@ -353,6 +357,9 @@ fn main() -> Result<()> {
                     let _ = tx.send(ok && io_ok);
                 }
                 if output_done {
+                    if grouped {
+                        termination::retire(&child);
+                    }
                     break child.wait()?;
                 }
             }
@@ -374,7 +381,7 @@ fn main() -> Result<()> {
                 }
                 output_done = true;
             }
-            Event::Signal(SIGCHLD) => {
+            Event::ChildStatusChanged => {
                 if success.is_none() {
                     success = child_success(&child)?;
                 }
@@ -384,11 +391,6 @@ fn main() -> Result<()> {
                     }
                     input_done = true;
                 }
-            }
-            Event::Signal(sig) => {
-                abort_child(&mut child, grouped)?;
-                child.wait()?;
-                std::process::exit(128 + sig);
             }
         }
     };

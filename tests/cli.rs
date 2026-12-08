@@ -152,15 +152,27 @@ fn truncated_input_aborts_nested_reader_unless_opted_out() {
 
 #[test]
 fn interruption_aborts_nested_reader_with_input_still_open() {
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
+    use nix::libc;
 
-    for signal in [Signal::SIGINT, Signal::SIGTERM] {
+    let signals = [
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGALRM,
+        libc::SIGABRT,
+        libc::SIGSEGV,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        libc::SIGRTMIN(),
+    ];
+    for signal in signals {
         let mut child = nested_reader(&[]);
-        let stdin = child.stdin.take().unwrap();
-        kill(Pid::from_raw(child.id() as i32), signal).unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"<partial>").unwrap();
+        // SAFETY: positive PID of our unreaped child, valid signal number.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
         let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(128 + signal as i32));
+        assert_eq!(output.status.code(), Some(128 + signal));
         assert!(output.stdout.is_empty());
         drop(stdin);
     }

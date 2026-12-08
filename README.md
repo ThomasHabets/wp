@@ -20,9 +20,14 @@ Examples:
 process.
 
 With `-i` (including `-io`), `wp` starts the command in a separate Unix
-process group. If input fails or `wp` receives SIGINT, SIGTERM, SIGHUP, or
-SIGQUIT, it kills that group before closing the command's input pipe. This
-covers subprocesses that stay in the group, including commands run by a shell.
+process group. On input failure or a handled terminating signal (including
+SIGUSR1, SIGUSR2, SIGINT and SIGTERM), it kills that group before closing
+the command's input pipe. This covers subprocesses that stay in the group.
+Inherited ignored signals keep their usual behavior.
+
+SIGKILL cannot be caught. Killing only `wp` with SIGKILL can leave the
+command running and deliver EOF on partial input, allowing it to commit.
+Use SIGTERM when aborting the wrapper so it can clean up the group.
 
 Use `wp -i --no-process-group command ...` to keep the inherited process group
 and normal terminal signal handling. In this mode an input failure kills only
