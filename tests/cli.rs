@@ -270,3 +270,34 @@ fn termination_interrupts_a_blocked_final_flush() {
     kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
     assert_eq!(wait_for_exit(&mut child).code(), Some(143));
 }
+
+#[test]
+fn short_request_is_forwarded_before_the_child_waits_for_a_reply() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (writer, mut reader) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut child = Command::new(wp())
+        .args([
+            "-o",
+            "sh",
+            "-c",
+            "printf x; read -r reply && test \"$reply\" = ack",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(OwnedFd::from(writer))
+        .spawn()
+        .unwrap();
+
+    let mut frame = [0; 3];
+    reader.read_exact(&mut frame).unwrap();
+    assert_eq!(&frame, b"<x>");
+    child.stdin.take().unwrap().write_all(b"ack\n").unwrap();
+    let mut tail = Vec::new();
+    reader.read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, b"Z");
+    assert!(child.wait().unwrap().success());
+}

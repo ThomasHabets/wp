@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{LineWriter, Read, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Stdio;
@@ -9,7 +9,10 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nix::errno::Errno;
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::libc;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
@@ -185,15 +188,26 @@ fn forward_output(mut childout: ChildStdout, send_eof: mpsc::Receiver<bool>) -> 
         .as_fd()
         .try_clone_to_owned()
         .context("failed to duplicate stdout")?;
-    let mut stdout = LineWriter::new(File::from(fd));
+    let mut stdout = BufWriter::new(File::from(fd));
+    let flags = OFlag::from_bits_retain(fcntl(&childout, FcntlArg::F_GETFL)?);
+    fcntl(&childout, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))
+        .context("failed to make child stdout nonblocking")?;
     let mut buffer = [0; 4096];
     loop {
-        let n = childout
-            .read(&mut buffer)
-            .context("failed to read from child stdout")?;
-        if n == 0 {
-            break;
-        }
+        let n = match childout.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                stdout.flush().context("failed to flush stdout")?;
+                let mut fds = [PollFd::new(childout.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, PollTimeout::NONE) {
+                    Ok(_) | Err(Errno::EINTR) => continue,
+                    Err(e) => return Err(e).context("failed to wait for child stdout"),
+                }
+            }
+            Err(e) => return Err(e).context("failed to read from child stdout"),
+        };
         stdout
             .write_all(&encap(&buffer[..n]))
             .context("failed to write to stdout")?;
