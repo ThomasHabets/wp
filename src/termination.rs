@@ -1,5 +1,4 @@
 //! Kill the input process group before a terminating signal closes its pipe.
-use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -27,13 +26,13 @@ extern "C" fn terminate(sig: libc::c_int) {
     }
 }
 
-fn watch(sig: i32) -> io::Result<()> {
+fn watch(sig: i32) -> std::io::Result<()> {
     // SAFETY: sigaction initializes old on success. Keep ignored signals
     // ignored, and mask signals during cleanup on the handling thread.
     unsafe {
         let mut old = std::mem::MaybeUninit::uninit();
         if libc::sigaction(sig, std::ptr::null(), old.as_mut_ptr()) < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(std::io::Error::last_os_error());
         }
         let mut action = old.assume_init();
         if action.sa_sigaction == libc::SIG_IGN {
@@ -43,13 +42,13 @@ fn watch(sig: i32) -> io::Result<()> {
         action.sa_flags = libc::SA_ONSTACK;
         libc::sigfillset(&mut action.sa_mask);
         if libc::sigaction(sig, &action, std::ptr::null_mut()) < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(std::io::Error::last_os_error());
         }
     }
     Ok(())
 }
 
-pub fn spawn(command: &mut Command) -> io::Result<Child> {
+pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
     // Called before any worker threads exist. Hold signals across spawn
     // until the parent knows which group owns the child's input pipe.
     let original = SigSet::all().thread_swap_mask(SigmaskHow::SIG_BLOCK)?;

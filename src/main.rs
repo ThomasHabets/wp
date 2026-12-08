@@ -1,5 +1,3 @@
-mod termination;
-
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, ErrorKind, Read, Write};
@@ -20,6 +18,8 @@ use nix::sys::signal::{SigSet, Signal, killpg};
 use nix::unistd::Pid;
 use signal_hook::consts::SIGCHLD;
 use signal_hook::iterator::Signals;
+
+mod termination;
 
 const ESC: u8 = b'_';
 const EESC: u8 = b'-';
@@ -52,7 +52,10 @@ impl Decapper {
             count: 0,
         }
     }
-    fn add(&mut self, mut next: &std::process::ChildStdin, x: &[u8]) -> Result<()> {
+
+    // Decap and write all the data. Stateful, but does not return until all is
+    // written.
+    fn add(&mut self, mut downstream: &std::process::ChildStdin, x: &[u8]) -> Result<()> {
         let mut out = Vec::new();
         for ch in x {
             self.count += 1;
@@ -118,7 +121,8 @@ impl Decapper {
                 }
             };
         }
-        next.write_all(&out)
+        downstream
+            .write_all(&out)
             .context("failed to write to child stdin")
     }
 }
@@ -134,6 +138,9 @@ fn wait_readable(fd: BorrowedFd<'_>) -> Result<()> {
     }
 }
 
+// Read from wp's stdin, decap it, and pass it to the child process.
+//
+// If `-i` is not given, child just reads directly from stdin.
 fn forward_input(childin: &std::process::ChildStdin) -> Result<()> {
     let mut dec = Decapper::new();
     let mut stdin = std::io::stdin().lock();
@@ -202,7 +209,13 @@ struct Opt {
     command: Vec<OsString>,
 }
 
+// Take stdout from child, encap it, and send it to the real stdout.
+//
+// If `-o` is not given, the child just writes directly to the real stdout.
 fn forward_output(mut childout: ChildStdout, send_eof: mpsc::Receiver<bool>) -> Result<()> {
+    // Apparently the rust standard library will swallow the error if we try to
+    // write the EOF and flush to `std::io::stdout`, so we need to create our
+    // own duplicate.
     let fd = std::io::stdout()
         .as_fd()
         .try_clone_to_owned()
@@ -239,6 +252,7 @@ fn forward_output(mut childout: ChildStdout, send_eof: mpsc::Receiver<bool>) -> 
     Ok(())
 }
 
+// Final status of input forwarding, output forwarding, and child exiting.
 enum Event {
     Input(Result<()>, ChildStdin),
     Output(Result<()>),
